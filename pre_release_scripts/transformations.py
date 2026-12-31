@@ -1,7 +1,56 @@
 import pandas as pd
 import geopandas
 import pendulum
+import io
 import os
+import requests
+
+CRS = "WGS84"
+PAGE_SIZE = 50000
+
+
+def fetch_dataset(dataset_id, expected_columns):
+    """Fetch every row of a DataSF dataset via the SODA /resource endpoint.
+
+    The /api/id/<id>.csv export endpoint returns only 1,000 rows by default,
+    which silently truncated the data. Here we page with $limit/$offset over a
+    stable $order=:id and verify the row count against $select=count(*) so a
+    partial download fails loudly instead of overwriting good data.
+    """
+    base_url = f"https://data.sfgov.org/resource/{dataset_id}.csv"
+    count_response = requests.get(base_url, params={"$select": "count(*)"})
+    count_response.raise_for_status()
+    expected_count = int(pd.read_csv(io.BytesIO(count_response.content))["count"].iloc[0])
+
+    frames = []
+    offset = 0
+    while True:
+        response = requests.get(base_url, params={
+            "$limit": PAGE_SIZE,
+            "$offset": offset,
+            "$order": ":id",
+        })
+        response.raise_for_status()
+        page = pd.read_csv(io.BytesIO(response.content))
+        if page.empty:
+            break
+        frames.append(page)
+        offset += len(page)
+        if offset >= expected_count:
+            break
+
+    df = pd.concat(frames, ignore_index=True) if frames else pd.DataFrame()
+    if len(df) != expected_count:
+        raise RuntimeError(
+            f"Dataset {dataset_id}: downloaded {len(df)} rows but count(*) "
+            f"reports {expected_count}. Refusing to proceed with partial data.")
+    missing = set(expected_columns) - set(df.columns)
+    if missing:
+        raise RuntimeError(
+            f"Dataset {dataset_id}: missing expected columns {sorted(missing)}. "
+            f"Got {sorted(df.columns)}")
+    print(f"Dataset {dataset_id}: downloaded {len(df)} rows (count(*) = {expected_count})")
+    return df
 
 CRS = "WGS84"
 
@@ -108,7 +157,7 @@ def split_neighborhoods_and_write_to_file(df):
         neighborhood_df.to_file(f"{os.environ['DATA_PATH']}/neighborhoods/{name}.geojson", driver="GeoJSON")
 
 def main():
-    neighborhoods = pd.read_csv("https://data.sfgov.org/api/id/gfpk-269f.csv")
+    neighborhoods = fetch_dataset("gfpk-269f", ["the_geom", "name"])
     neighborhoods["geometry"] = geopandas.GeoSeries.from_wkt(neighborhoods["the_geom"], crs=CRS)
     neighborhoods = neighborhoods[["geometry", "name"]]
     neighborhoods = neighborhoods.rename(columns={"name": "NeighborhoodName"})
@@ -116,7 +165,9 @@ def main():
     neighborhoods["FileName"] = [get_file_name(x) for x in neighborhoods["NeighborhoodName"]]
     neighborhoods.to_file(f"{os.environ['DATA_PATH']}/neighborhoods.geojson", driver="GeoJSON")
 
-    df = pd.read_csv("https://data.sfgov.org/api/id/yhqp-riqs.csv")
+    df = fetch_dataset("yhqp-riqs", ["corridor", "limits", "cnnrightleft", "blockside",
+                                     "weekday", "fullname", "fromhour", "tohour", "week1",
+                                     "week2", "week3", "week4", "week5", "holidays", "line"])
     # The SODA 3.x export endpoint returns lowercase API field names; map them
     # to the display names used throughout this script.
     df = df.rename(columns={"corridor": "Corridor", "limits": "Limits", "cnnrightleft": "CNNRightLeft",
